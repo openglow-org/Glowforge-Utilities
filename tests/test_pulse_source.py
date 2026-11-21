@@ -203,3 +203,50 @@ def test_a_length_that_cannot_be_true_is_left_unknown():
     body = bytearray(gzip.compress(_puls(b'abcdef')))
     body[-4:] = struct.pack('<I', 4)
     assert PulseSource(bytes(body)).program_size is None
+
+
+# -- the scan of the whole stream, before any of it plays ----------------
+
+def test_the_scan_finds_the_first_fire_byte_and_the_x_and_y_steps():
+    # Z steps (0x20, 0x60), X (0x01, 0x03) and Y (0x04, 0x0c) steps,
+    # direction bits alone (0x02, 0x08), which move nothing, a power byte
+    # whose bit 4 is set (0x90), which is no FIRE byte, and one whose bits
+    # 0 and 2 are set (0x85), which steps nothing. The X and Y
+    # steps are counted across the scan's chunks; a FIRE byte is found at
+    # the payload's first byte, at a chunk's first byte (1 MiB) and past
+    # the first chunk in a compressed body. The scan leaves the source's
+    # own reads where they were.
+    moves = b'\x20\x60\x00' * 100 + b'\x01\x03\x04\x0c\x02\x08' + b'\x90\x85'
+    mib = 1024 * 1024
+    for payload, fire_at, xy, pack in ((b'\x20\x60\x00' * 100, None, 0, _puls),
+                                       (moves, None, 4, _puls),
+                                       (moves + bytes(2 * mib), None, 4,
+                                        lambda p: gzip.compress(_puls(p))),
+                                       (b'\x11' + moves, 0, None, _puls),
+                                       (bytes(mib) + b'\x11' + moves, mib, None, _puls),
+                                       (moves + bytes(2 * mib) + b'\x11', len(moves) + 2 * mib, None,
+                                        lambda p: gzip.compress(_puls(p)))):
+        source = PulseSource(pack(payload))
+        source.read(3)
+        found = source.scan()
+        assert found.fire_at == fire_at, (fire_at, found)
+        if xy is not None:
+            assert found.xy_steps == xy, found
+        assert source.read(3) == payload[3:6]
+
+
+def test_a_stop_asked_before_every_chunk_ends_the_scan_with_no_answer():
+    # A stop that turns true at its second reading, over a body of three
+    # chunks: the scan asks before each chunk and gives no answer.
+    asked = []
+
+    def stop():
+        asked.append(1)
+        return len(asked) == 2
+    assert PulseSource(_puls(b'\x01' * (3 * 1024 * 1024))).scan(should_stop=stop) is None
+    assert len(asked) == 2
+    # A stop already true ends it before the first chunk is read, even one
+    # that holds a FIRE byte.
+    del asked[:]
+    assert PulseSource(_puls(b'\x11' * 10)).scan(should_stop=lambda: asked.append(1) or True) is None
+    assert len(asked) == 1

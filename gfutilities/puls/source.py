@@ -8,6 +8,7 @@ SPDX-License-Identifier:    MIT
 import logging
 import struct
 import zlib
+from collections import namedtuple
 
 from gfutilities._common import LOGGER_NAME
 
@@ -31,6 +32,20 @@ _GZIP_MAGIC = b'\x1f\x8b'
 _GZIP_MIN = 18
 
 logger = logging.getLogger(LOGGER_NAME)
+
+# The pulse byte: bit 7 set is a laser power level and moves nothing; bit 7
+# clear is a step byte, whose bit 0 steps X, bit 2 steps Y and bit 4 is
+# FIRE. One flag per byte value, for a scan that costs a translate and a
+# count per chunk.
+_FIRE_FLAGS = bytes(1 if not b & 0x80 and b & 0x10 else 0 for b in range(256))
+_XY_FLAGS = bytes(1 if not b & 0x80 and b & 0x05 else 0 for b in range(256))
+
+# Payload bytes inflated per pass of a scan.
+_SCAN_CHUNK = 1024 * 1024
+
+# What a scan of the whole payload found: the offset of the first FIRE
+# byte (None: none), and how many step bytes step X or Y.
+PayloadScan = namedtuple('PayloadScan', ('fire_at', 'xy_steps'))
 
 
 class PulseSourceError(Exception):
@@ -160,6 +175,28 @@ class PulseSource:
         out = bytes(self._out[:count])
         del self._out[:count]
         return out
+
+    def scan(self, should_stop=None):
+        """The whole payload read once, before any of it plays: where its
+        first FIRE byte is, and how many of its step bytes move X or Y.
+
+        The scan inflates the body again with a decoder of its own, a chunk
+        at a time, so this source's own reads are not moved and the decoded
+        window stays one chunk. It ends at the first FIRE byte. None when
+        ``should_stop``, asked before every chunk, answers true first."""
+        scanner = PulseSource(self._body)
+        offset, xy = 0, 0
+        while True:
+            if should_stop is not None and should_stop():
+                return None
+            chunk = scanner.read(_SCAN_CHUNK)
+            if not chunk:
+                return PayloadScan(None, xy)
+            fire = chunk.translate(_FIRE_FLAGS).find(1)
+            if fire >= 0:
+                return PayloadScan(offset + fire, xy)
+            xy += chunk.translate(_XY_FLAGS).count(1)
+            offset += len(chunk)
 
     @property
     def body_size(self) -> int:

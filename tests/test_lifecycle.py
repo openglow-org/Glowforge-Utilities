@@ -371,6 +371,15 @@ def test_fetch_motion_runs_a_job_at_the_limit(monkeypatch):
     assert not resp.closed              # the caller still owns a live source
 
 
+def test_fetch_motion_checks_a_print_header_as_a_print(monkeypatch):
+    # The same header with no motor currents: a motion loads, a print is
+    # refused before the caller gets a source.
+    for print_job, loads in ((False, True), (True, False)):
+        monkeypatch.setattr(ws, 'request', lambda *a, **k: _StreamResp(_fake_puls(bytes(64))))
+        info, source = ws.fetch_motion(None, 'https://x', print_job=print_job)
+        assert bool(info) is loads and (source is not None) is loads
+
+
 def test_fetch_motion_warns_past_the_warning_level_and_runs_the_job(monkeypatch, caplog):
     data = _fake_puls(bytes(2048))
     monkeypatch.setattr(ws, 'request', lambda *a, **k: _StreamResp(data, declared=len(data)))

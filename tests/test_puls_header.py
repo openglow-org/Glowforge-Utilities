@@ -5,7 +5,7 @@ https://community.openglow.org
 
 SPDX-License-Identifier:    MIT
 """
-from gfutilities.service.websocket import check_puls_header
+from gfutilities.service.websocket import HEADER_BANDS, check_puls_header
 
 
 # A header shaped like the ones the service actually sends: a real step
@@ -78,6 +78,31 @@ def test_unusable_step_frequency_is_refused():
 def test_the_service_microstep_mode_is_accepted():
     # Every header the service has sent carries 8 on both axes.
     assert check_puls_header(_header(XSmm=8, YSmm=8), 123456) is None
+
+
+def test_a_motion_value_outside_the_captured_band_is_refused():
+    # The tick and the four X and Y currents: each band's edges are taken,
+    # one past either edge is refused, whatever kind of job carries it.
+    for tag, (low, high) in HEADER_BANDS.items():
+        for value, refused in ((low - 1, True), (low, False), (high, False), (high + 1, True)):
+            reason = check_puls_header(_header(**{tag: value}), 123456)
+            assert (reason is not None) is refused, (tag, value, reason)
+            if refused:
+                assert tag in reason
+    assert HEADER_BANDS == {'STfr': (10000, 28160), 'XSrc': (135, 135), 'XShc': (33, 33),
+                            'YSrc': (22, 22), 'YShc': (5, 5)}
+
+
+def test_a_print_without_its_motor_currents_is_refused():
+    currents = {'XSrc': 135, 'XShc': 33, 'YSrc': 22, 'YShc': 5}
+    assert check_puls_header(_header(**currents), 123456, print_job=True) is None
+    for tag in currents:
+        partial = dict(currents)
+        del partial[tag]
+        reason = check_puls_header(_header(**partial), 123456, print_job=True)
+        assert reason is not None and tag in reason, (tag, reason)
+        # A motion or a hunt may leave them out.
+        assert check_puls_header(_header(**partial), 123456) is None
 
 
 def test_another_microstep_mode_is_refused():

@@ -614,7 +614,34 @@ def img_upload(s: Session, img: bytes, msg: dict) -> bool:
     return True
 
 
-def check_puls_header(header: dict, serial: Any = None) -> Union[str, None]:
+# The motion values a header may carry, as the band every captured factory
+# header falls in (lowest, highest): the machine tick and the X and Y
+# stepper currents, run and hold, in the drivers' DAC counts. Every captured
+# header, Basic, Plus and Pro, prints, motions and hunts, carries a tick of
+# 10000 or 28160 Hz and the currents X 135 (33 at hold) and Y 22 (5 at
+# hold). The currents are the GRBL controller's own, and 28160 Hz is its
+# tick at the service's x8. A value outside its band is a job planned for a
+# machine this is not, or a broken or hostile service: the job is refused
+# before a byte reaches the ring, whatever kind of job it is. The DAC's 0 is
+# its minimum, not zero current, and a low current stalls the gantry under
+# a lit job as surely as a high one heats the motors, so the band binds
+# both ends.
+HEADER_BANDS = {
+    'STfr': (10000, 28160),
+    'XSrc': (135, 135),
+    'XShc': (33, 33),
+    'YSrc': (22, 22),
+    'YShc': (5, 5),
+}
+
+# The current tags a print must carry: a print with no run current would
+# play at whatever the drivers hold, and one with no hold current would
+# leave its run current on the drivers at idle.
+PRINT_CURRENT_TAGS = ('XSrc', 'YSrc', 'XShc', 'YShc')
+
+
+def check_puls_header(header: dict, serial: Any = None,
+                      print_job: bool = False) -> Union[str, None]:
     """
     Decide whether a pulse file may run on this machine.
 
@@ -624,12 +651,24 @@ def check_puls_header(header: dict, serial: Any = None) -> Union[str, None]:
 
     :param header: parsed pulse header, 4-character tags to integers
     :param serial: this machine's serial number
+    :param print_job: the job is a print, which must carry its currents
     :return: None when the header is acceptable, else the reason to refuse
     :rtype: Union[str, None]
     """
     stfr = header.get('STfr')
     if not isinstance(stfr, int) or stfr <= 0:
         return 'no usable STfr (%r) to clock the step stream' % (stfr,)
+
+    for tag, (low, high) in HEADER_BANDS.items():
+        value = header.get(tag)
+        if value is not None and not low <= value <= high:
+            return '%s=%r is outside the %s to %s every captured header carries' % (
+                tag, value, low, high)
+    if print_job:
+        missing = [tag for tag in PRINT_CURRENT_TAGS if header.get(tag) is None]
+        if missing:
+            return 'a print header without %s: the motor currents are undeclared' % (
+                ', '.join(missing))
 
     # A job carries the serial of the machine it was cut for. Zero means the
     # service did not lock it, which the factory accepts and this machine has
@@ -741,7 +780,8 @@ def _wait_or_stop(secs: float, should_stop) -> bool:
 
 
 def fetch_motion(s: Session, url: str, warn_bytes: int = PULSE_WARN_BYTES,
-                 reject_bytes: int = PULSE_REJECT_BYTES, should_stop=None) -> tuple:
+                 reject_bytes: int = PULSE_REJECT_BYTES, should_stop=None,
+                 print_job: bool = False) -> tuple:
     """Downloads a motion/print job into memory and parses its header.
 
     Returns ``(info, source)``, or ``(False, None)`` if the job is not one
@@ -776,6 +816,7 @@ def fetch_motion(s: Session, url: str, warn_bytes: int = PULSE_WARN_BYTES,
     :param warn_bytes: log a body at or past this size
     :param reject_bytes: refuse a body past this size
     :param should_stop: callable read per piece; true ends the download
+    :param print_job: the job is a print (check_puls_header)
     """
     scheme = urlsplit(str(url)).scheme
     if scheme not in ('https', 'file'):
@@ -845,7 +886,7 @@ def fetch_motion(s: Session, url: str, warn_bytes: int = PULSE_WARN_BYTES,
     # Validate everything the run-time math depends on BEFORE the first byte
     # reaches the ring: a refusal past that point leaves a job loaded with
     # nobody to run it.
-    reason = check_puls_header(source.header, get_cfg('MACHINE.SERIAL'))
+    reason = check_puls_header(source.header, get_cfg('MACHINE.SERIAL'), print_job)
     if reason is not None:
         logger.error('refusing the job: %s' % reason)
         return False, None
